@@ -1,10 +1,11 @@
 import os
+from pathlib import Path
 import httpx
 from dotenv import load_dotenv
 from openai import OpenAI
 
 # 读取 .env 文件
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 api_key = os.environ["MODEL_API_KEY"]
 base_url = os.environ["MODEL_BASE_URL"]
 model_id = os.environ["MODEL_NAME"]

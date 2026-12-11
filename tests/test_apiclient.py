@@ -2,14 +2,16 @@ import json
 
 import pytest
 import requests
+from dotenv import load_dotenv
 
-import apiclient as client
+from api_client import client, cli, models
 
 
 @pytest.fixture(autouse=True)
 def isolate_default_log(monkeypatch, tmp_path):
     # Keep tests from writing to the user's real log file.
-    monkeypatch.setattr(client, "__file__", str(tmp_path / "apiclient.py"))
+    monkeypatch.setattr(cli, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(cli, "load_dotenv", lambda *a, **kw: None)
 
 
 def response(status=200, body=None):
@@ -74,7 +76,7 @@ def test_post_timeout_and_log_secrecy(monkeypatch, capsys):
     calls, _ = setup_mock(monkeypatch, [response(body={"data": {"echo": "secret"}})])
     monkeypatch.setenv("API_URL", "https://example.com/secret?token=secret")
     monkeypatch.setenv("API_KEY", "secret")
-    assert client.main(["POST", "--data", '{"x":1}', "--connect-timeout", "2", "--read-timeout", "7"]) == 0
+    assert cli.main(["POST", "--data", '{"x":1}', "--connect-timeout", "2", "--read-timeout", "7"]) == 0
     output = capsys.readouterr()
     assert "secret" not in output.out + output.err
     log = json.loads(output.err)
@@ -91,7 +93,7 @@ def test_network_error_is_sanitized(monkeypatch, capsys):
     calls, sleeps = setup_mock(monkeypatch, [requests.ConnectionError("secret")])
     monkeypatch.setenv("API_URL", "https://example.com")
     monkeypatch.setenv("API_KEY", "secret")
-    assert client.main(["GET"]) == 1
+    assert cli.main(["GET"]) == 1
     assert "secret" not in capsys.readouterr().err
     assert len(calls) == 1 and not sleeps
 
@@ -107,7 +109,7 @@ def test_invalid_json(monkeypatch):
 
 @pytest.mark.parametrize("method", ["GET", "POST"])
 def test_model_configuration(monkeypatch, capsys, method):
-    monkeypatch.setattr(client, "load_dotenv", lambda *a, **kw: None)
+    monkeypatch.setattr(cli, "load_dotenv", lambda *a, **kw: None)
     monkeypatch.delenv("API_URL", raising=False)
     monkeypatch.setenv("MODEL_BASE_URL", "https://example.com/v4/")
     monkeypatch.setenv("MODEL_API_KEY", "model-secret")
@@ -115,7 +117,7 @@ def test_model_configuration(monkeypatch, capsys, method):
     body = {"id": "reply-1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "model-secret"}}]}
     calls, _ = setup_mock(monkeypatch, [response(body=body if method == "POST" else {"data": []})])
     args = [method, "--prompt", "hello"] if method == "POST" else [method]
-    assert client.main(args) == 0
+    assert cli.main(args) == 0
     assert calls[0][0][1] == "https://example.com/v4/" + ("models" if method == "GET" else "chat/completions")
     if method == "POST":
         assert calls[0][1]["json"] == {"model": "test-model", "messages": [{"role": "user", "content": "hello"}], "stream": False}
@@ -125,18 +127,18 @@ def test_model_configuration(monkeypatch, capsys, method):
 
 def test_chat_response_contract():
     with pytest.raises(client.ValidationError):
-        client.ChatResponse.model_validate({"data": {}})
+        models.ChatResponse.model_validate({"data": {}})
 
 
 def test_log_file_appends_retries_and_errors(monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(client, "load_dotenv", lambda *a, **kw: None)
+    monkeypatch.setattr(cli, "load_dotenv", lambda *a, **kw: None)
     monkeypatch.setenv("API_URL", "https://example.com/secret?key=secret")
     monkeypatch.setenv("API_KEY", "secret")
     calls, sleeps = setup_mock(monkeypatch, [response(429), response(), response(401)])
     path = tmp_path / "nested" / "requests.jsonl"
     args = ["GET", "--log-file", str(path)]
-    assert client.main(args) == 0
-    assert client.main(args) == 1
+    assert cli.main(args) == 0
+    assert cli.main(args) == 1
     content = path.read_text(encoding="utf-8")
     records = [json.loads(line) for line in content.splitlines()]
     assert [r.get("status_code") for r in records] == [429, 200, 401, None]
@@ -151,7 +153,7 @@ def test_log_file_open_failure_prevents_request(monkeypatch, tmp_path, capsys):
     calls, _ = setup_mock(monkeypatch, [])
     directory = tmp_path / "directory"
     directory.mkdir()
-    assert client.main(["GET", "--log-file", str(directory)]) == 1
+    assert cli.main(["GET", "--log-file", str(directory)]) == 1
     assert not calls
     assert "Traceback" not in capsys.readouterr().err
 
@@ -169,3 +171,23 @@ def test_log_write_failure_is_safe(monkeypatch, capsys):
         client.request_api("https://example.com", "secret", log_file=BrokenFile())
     assert len(calls) == 1 and closed == [True]
     assert "secret" not in capsys.readouterr().err
+
+
+def test_config_and_logs_resolve_from_project_root(monkeypatch, tmp_path):
+    for name in ("API_URL", "API_KEY", "MODEL_BASE_URL", "MODEL_API_KEY", "MODEL_NAME"):
+        monkeypatch.delenv(name, raising=False)
+    # dotenv writes to os.environ, so register these keys for monkeypatch cleanup.
+    monkeypatch.setenv("API_URL", "")
+    monkeypatch.setenv("API_KEY", "")
+    monkeypatch.delenv("API_URL")
+    monkeypatch.delenv("API_KEY")
+    (tmp_path / ".env").write_text("API_URL=https://example.com/api\nAPI_KEY=test-key\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setattr(cli, "load_dotenv", load_dotenv)
+    calls, _ = setup_mock(monkeypatch, [response()])
+    assert cli.main(["GET"]) == 0
+    assert calls[0][0][1] == "https://example.com/api"
+    assert (tmp_path / "logs" / "apiclient.jsonl").is_file()
+    assert not (elsewhere / "logs").exists()
